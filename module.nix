@@ -48,7 +48,7 @@ in
   systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
 
   environment.systemPackages = [
-    (pkgs.writeShellScriptBin "myapps-update" ''
+    (pkgs.writeShellScriptBin "upd-myapps" ''
       set -e
       sudo nixos-rebuild switch --option tarball-ttl 0
       sudo systemctl restart myapps.target

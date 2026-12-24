@@ -1,16 +1,8 @@
 pkgs: {
-  # website = {
-  #   repo = "https://github.com/Tsunami014/Website";
-  #   packages = [ pkgs.minify ];
-  #   build = "npm ci";
-  #   run = "./build.sh";
-  # };
-  #
-  # bot = {
-  #   repo = "https://github.com/you/bot";
-  #   packages = [ pkgs.python3 ];
-  #   run = "python3 main.py";
-  #   # ref = "main";                      # branch or tag
-  #   # envFile = "/var/secrets/bot.env";  # keep secrets out of git
-  # };
+  website = {
+    repo = "https://github.com/Tsunami014/Website";
+    packages = [ pkgs.minify pkgs.python3 ];
+    build = "./build.sh";
+    run = "python3 -m http.server 2203 --bind 127.0.0.1 -d out/";
+  };
 }
