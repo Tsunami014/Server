@@ -2,6 +2,9 @@
 let
   apps = import ./apps.nix pkgs;
 
+  # A safe credential name for each destination path
+  secretId = dest: builtins.hashString "sha256" dest;
+
   mkService = name: app: lib.nameValuePair "myapps-${name}" {
     wantedBy = [ "myapps.target" ];
     partOf = [ "myapps.target" ]; # restarting the target restarts this
@@ -23,6 +26,9 @@ let
         echo "fetch failed, using the existing checkout"
         git rev-parse --verify HEAD
       fi
+      ${lib.concatMapStrings (dest: ''
+        install -D -m 600 "$CREDENTIALS_DIRECTORY/${secretId dest}" ${lib.escapeShellArg dest}
+      '') (builtins.attrNames (app.secrets or { }))}
       ${app.build or ""}
     '';
 
@@ -37,25 +43,46 @@ let
       Restart = "always";
       RestartSec = 10;
       TimeoutStartSec = "15min";
+      LoadCredential = lib.mapAttrsToList
+        (dest: source: "${secretId dest}:${source}")
+        (app.secrets or { });
     } // lib.optionalAttrs (app ? envFile) {
       EnvironmentFile = app.envFile;
     };
   };
 in
 {
-  systemd.services = lib.mapAttrs' mkService apps;
+  options.myapps.dashboardHost = lib.mkOption {
+    type = lib.types.str;
+    example = "192.168.1.50";
+    description = "IP address or domain you type to reach the dashboard.";
+  };
 
-  systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
+  config = {
+    systemd.services = lib.mapAttrs' mkService apps;
 
-  environment.systemPackages = [
-    (pkgs.writeShellScriptBin "upd-myapps" ''
-      set -e
-      sudo nixos-rebuild switch --option tarball-ttl 0
-      sudo systemctl restart myapps.target
-    '')
-    pkgs.systemctl-tui
-  ];
+    systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
 
-  # Web dashboard on port 9090 (not opened in the firewall)
-  services.cockpit.enable = true;
+    environment.systemPackages = [
+      (pkgs.writeShellScriptBin "upd-myapps" ''
+        set -e
+        sudo nixos-rebuild switch --option tarball-ttl 0
+        sudo systemctl restart myapps.target
+      '')
+      pkgs.systemctl-tui
+    ];
+
+    # Web dashboard
+    services.cockpit = {
+      enable = true;
+      openFirewall = true;
+      allowed-origins = [
+        "https://${config.myapps.dashboardHost}:${toString config.services.cockpit.port}"
+      ];
+    };
+
+    programs.bash.interactiveShellInit = ''
+      echo "Dashboard: https://${config.myapps.dashboardHost}:${toString config.services.cockpit.port}"
+    '';
+  };
 }
