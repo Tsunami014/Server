@@ -1,94 +1,99 @@
 { config, lib, pkgs, ... }:
 let
   apps = import ./apps.nix pkgs;
+  home = "/var/lib/myapps";
+  secretId = app: dest: builtins.hashString "sha256" "${app}/${dest}";
 
-  # A safe credential name for each destination path
-  secretId = dest: builtins.hashString "sha256" dest;
+  # Fetch, add secrets, build, then run one app
+  launcher = name: app: pkgs.writeShellScript "myapps-${name}" ''
+    set -eo pipefail
+    export PATH=${lib.makeBinPath ([ pkgs.git pkgs.coreutils pkgs.bash ] ++ (app.packages or [ ]))}:$PATH
 
-  mkService = name: app: lib.nameValuePair "myapps-${name}" {
-    wantedBy = [ "myapps.target" ];
-    partOf = [ "myapps.target" ]; # restarting the target restarts this
-    wants = [ "network-online.target" ];
-    after = [ "network-online.target" ];
-    path = [ pkgs.git ] ++ (app.packages or [ ]);
-    environment.HOME = "/var/lib/myapps-${name}";
-    startLimitIntervalSec = 0; # keep retrying, like pm2
+    mkdir -p ${home}/${name}
+    cd ${home}/${name}
+    [ -d .git ] || git init -q
+    git remote remove origin 2>/dev/null || true
+    git remote add origin ${lib.escapeShellArg app.repo}
+    if git fetch --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
+      git reset --hard FETCH_HEAD
+    else
+      echo "fetch failed, using the existing checkout"
+      git rev-parse --verify HEAD
+    fi
 
-    preStart = ''
-      cd "$HOME"
-      [ -d src/.git ] || git init -q src
-      cd src
-      git remote remove origin 2>/dev/null || true
-      git remote add origin ${lib.escapeShellArg app.repo}
-      if git fetch --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
-        git reset --hard FETCH_HEAD
-      else
-        echo "fetch failed, using the existing checkout"
-        git rev-parse --verify HEAD
-      fi
-      ${lib.concatMapStrings (dest: ''
-        install -D -m 600 "$CREDENTIALS_DIRECTORY/${secretId dest}" ${lib.escapeShellArg dest}
-      '') (builtins.attrNames (app.secrets or { }))}
-      ${app.build or ""}
-    '';
+    ${lib.concatMapStrings (dest: ''
+      install -D -m 600 "$CREDENTIALS_DIRECTORY/${secretId name dest}" ${lib.escapeShellArg dest}
+    '') (builtins.attrNames (app.secrets or { }))}
+    ${lib.optionalString (app ? envFile) ''
+      set -a
+      . "$CREDENTIALS_DIRECTORY/${secretId name "env"}"
+      set +a
+    ''}
+    ${app.build or ""}
+    ${lib.optionalString (!lib.hasInfix "\n" app.run) "exec "}${app.run}
+  '';
 
-    script = ''
-      cd "$HOME/src"
-      ${app.run}
-    '';
+  ecosystem = pkgs.writeText "ecosystem.json" (builtins.toJSON {
+    apps = lib.mapAttrsToList (name: app: {
+      inherit name;
+      script = "${launcher name app}";
+      interpreter = "none";
+      time = true; # timestamps in logs
+      exp_backoff_restart_delay = 1000; # back off when crashing
+    }) apps;
+  });
 
-    serviceConfig = {
-      DynamicUser = true;
-      StateDirectory = "myapps-${name}";
-      Restart = "always";
-      RestartSec = 10;
-      TimeoutStartSec = "15min";
-      LoadCredential = lib.mapAttrsToList
-        (dest: source: "${secretId dest}:${source}")
-        (app.secrets or { });
-    } // lib.optionalAttrs (app ? envFile) {
-      EnvironmentFile = app.envFile;
-    };
-  };
-  names = toString (builtins.attrNames apps);
+  credentials = lib.concatLists (lib.mapAttrsToList (name: app:
+    lib.mapAttrsToList (dest: source: "${secretId name dest}:${source}") (app.secrets or { })
+    ++ lib.optional (app ? envFile) "${secretId name "env"}:${app.envFile}"
+  ) apps);
 
+  # Run pm2 commands against the server's pm2
   myapps = pkgs.writeShellScriptBin "myapps" ''
-    usage() { echo "usage: myapps [logs NAME | restart NAME]"; exit 1; }
-    get() { systemctl show "myapps-$1" -p "$2" --value; }
-    num() { case "$1" in ""|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
-
-    case "''${1:-}" in
-      "")
-        declare -A before
-        for n in ${names}; do before[$n]=$(num "$(get $n CPUUsageNSec)"); done
-        sleep 1
-        printf '%-16s %-10s %6s %8s %9s\n' APP STATE CPU MEMORY RESTARTS
-        for n in ${names}; do
-          cpu=$(( ($(num "$(get $n CPUUsageNSec)") - ''${before[$n]}) / 10000000 ))
-          mem=$(( $(num "$(get $n MemoryCurrent)") / 1048576 ))
-          printf '%-16s %-10s %5s%% %6sMB %9s\n' $n "$(get $n ActiveState)" $cpu $mem "$(get $n NRestarts)"
-        done ;;
-      logs) [ -n "''${2:-}" ] || usage; journalctl -u "myapps-$2" -n 100 -f ;;
-      restart) [ -n "''${2:-}" ] || usage; sudo systemctl restart "myapps-$2" ;;
-      *) usage ;;
-    esac
+    cd /
+    exec sudo -u myapps env HOME=${home} PM2_HOME=${home}/.pm2 ${pkgs.pm2}/bin/pm2 "$@"
   '';
 in
 {
-  systemd.services = lib.mapAttrs' mkService apps;
+  users.users.myapps = { isSystemUser = true; group = "myapps"; inherit home; };
+  users.groups.myapps = { };
 
-  systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
+  systemd.services.myapps = {
+    wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    environment = { HOME = home; PM2_HOME = "${home}/.pm2"; PYTHONUNBUFFERED = "1"; };
+    serviceConfig = {
+      User = "myapps";
+      StateDirectory = "myapps";
+      LoadCredential = credentials;
+      ExecStart = "${pkgs.pm2}/bin/pm2-runtime start ${ecosystem}";
+      Restart = "always";
+      RestartSec = 10;
+    };
+  };
+
+  # Stop log files growing forever
+  services.logrotate.settings.myapps = {
+    files = "${home}/.pm2/logs/*.log";
+    su = "myapps myapps";
+    frequency = "daily";
+    rotate = 7;
+    compress = true;
+    copytruncate = true;
+    missingok = true;
+  };
 
   environment.systemPackages = [
     myapps
-    (pkgs.writeShellScriptBin "myapps-upd" ''
+    (pkgs.writeShellScriptBin "upd-myapps" ''
       set -e
       sudo nixos-rebuild switch --option tarball-ttl 0
-      sudo systemctl restart myapps.target
+      sudo systemctl restart myapps
     '')
   ];
 
   programs.bash.interactiveShellInit = ''
-    echo "Apps: 'myapps' for status, 'myapps logs NAME', 'myapps restart NAME', 'myapps-upd' to update"
+    echo "Apps: 'myapps monit' to monitor, 'myapps logs' for logs, 'upd-myapps' to update"
   '';
 }
