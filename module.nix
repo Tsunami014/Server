@@ -7,6 +7,7 @@ let
   # Fetch, add secrets, build, then run one app
   launcher = name: app: pkgs.writeShellScript "myapps-${name}" ''
     set -eo pipefail
+    echo "=== NEW RUN ==="
     export PATH=${lib.makeBinPath ([ pkgs.git pkgs.coreutils pkgs.bash ] ++ (app.packages or [ ]))}:$PATH
 
     mkdir -p ${home}/${name}
@@ -55,6 +56,8 @@ let
   myapps = pkgs.writeShellScriptBin "myapps" ''
     cd /
     case "''${1:-monit}" in
+      update)
+        sudo nixos-rebuild switch --option tarball-ttl 0 && sudo systemctl restart myapps ;;
       monit) exec ${asApps} TERM="$TERM" COLORTERM="$COLORTERM" ${python}/bin/python ${./monitor.py} ${pkgs.pm2}/bin/pm2 ;;
       *) exec ${asApps} ${pkgs.pm2}/bin/pm2 "$@" ;;
     esac
@@ -103,14 +106,21 @@ in
 
   environment.systemPackages = [
     myapps
-    (pkgs.writeShellScriptBin "upd-myapps" ''
-      set -e
-      sudo nixos-rebuild switch --option tarball-ttl 0
-      sudo systemctl restart myapps
-    '')
   ];
 
   programs.bash.interactiveShellInit = ''
-    echo "Apps: 'myapps' to monitor, 'upd-myapps' to update"
+    _myapps() {
+      local cur="''${COMP_WORDS[COMP_CWORD]}" words=""
+      if [ "$COMP_CWORD" -eq 1 ]; then
+        words="monit list logs restart stop start update"
+      elif [ "$COMP_CWORD" -eq 2 ]; then
+        case "''${COMP_WORDS[1]}" in
+          logs|restart|stop|start) words="${toString (builtins.attrNames apps)}" ;;
+        esac
+      fi
+      COMPREPLY=( $(compgen -W "$words" -- "$cur") )
+    }
+    complete -F _myapps myapps
+    echo "Apps: 'myapps' to monitor, 'myapps update' to update"
   '';
 }
