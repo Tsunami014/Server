@@ -73,6 +73,16 @@ in
     };
   };
 
+  # Say exactly which secret files are missing, before systemd fails on them
+  system.activationScripts.myappsSecrets = lib.concatStrings (lib.mapAttrsToList (name: app:
+    lib.concatMapStrings (file: ''
+      if [ ! -f ${lib.escapeShellArg file} ]; then
+        printf '\033[1;31mMYAPPS ERROR: app %s needs a missing file: %s\033[0m\n' ${lib.escapeShellArg name} ${lib.escapeShellArg file} >&2
+        printf '\033[1;33m  Create it with sudoedit, or remove it from apps.nix\033[0m\n' >&2
+      fi
+    '') (builtins.attrValues (app.secrets or { }) ++ lib.optional (app ? envFile) app.envFile)
+  ) apps);
+
   # Stop log files growing forever
   services.logrotate.settings.myapps = {
     files = "${home}/.pm2/logs/*.log";
