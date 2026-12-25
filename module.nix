@@ -50,39 +50,45 @@ let
       EnvironmentFile = app.envFile;
     };
   };
+  names = toString (builtins.attrNames apps);
+
+  myapps = pkgs.writeShellScriptBin "myapps" ''
+    usage() { echo "usage: myapps [logs NAME | restart NAME]"; exit 1; }
+    get() { systemctl show "myapps-$1" -p "$2" --value; }
+    num() { case "$1" in ""|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+    case "''${1:-}" in
+      "")
+        declare -A before
+        for n in ${names}; do before[$n]=$(num "$(get $n CPUUsageNSec)"); done
+        sleep 1
+        printf '%-16s %-10s %6s %8s %9s\n' APP STATE CPU MEMORY RESTARTS
+        for n in ${names}; do
+          cpu=$(( ($(num "$(get $n CPUUsageNSec)") - ''${before[$n]}) / 10000000 ))
+          mem=$(( $(num "$(get $n MemoryCurrent)") / 1048576 ))
+          printf '%-16s %-10s %5s%% %6sMB %9s\n' $n "$(get $n ActiveState)" $cpu $mem "$(get $n NRestarts)"
+        done ;;
+      logs) [ -n "''${2:-}" ] || usage; journalctl -u "myapps-$2" -n 100 -f ;;
+      restart) [ -n "''${2:-}" ] || usage; sudo systemctl restart "myapps-$2" ;;
+      *) usage ;;
+    esac
+  '';
 in
 {
-  options.myapps.dashboardHost = lib.mkOption {
-    type = lib.types.str;
-    example = "192.168.1.50";
-    description = "IP address or domain you type to reach the dashboard.";
-  };
+  systemd.services = lib.mapAttrs' mkService apps;
 
-  config = {
-    systemd.services = lib.mapAttrs' mkService apps;
+  systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
 
-    systemd.targets.myapps.wantedBy = [ "multi-user.target" ];
+  environment.systemPackages = [
+    myapps
+    (pkgs.writeShellScriptBin "myapps-upd" ''
+      set -e
+      sudo nixos-rebuild switch --option tarball-ttl 0
+      sudo systemctl restart myapps.target
+    '')
+  ];
 
-    environment.systemPackages = [
-      (pkgs.writeShellScriptBin "upd-myapps" ''
-        set -e
-        sudo nixos-rebuild switch --option tarball-ttl 0
-        sudo systemctl restart myapps.target
-      '')
-      pkgs.systemctl-tui
-    ];
-
-    # Web dashboard
-    services.cockpit = {
-      enable = true;
-      openFirewall = true;
-      allowed-origins = [
-        "https://${config.myapps.dashboardHost}:${toString config.services.cockpit.port}"
-      ];
-    };
-
-    programs.bash.interactiveShellInit = ''
-      echo "Dashboard: https://${config.myapps.dashboardHost}:${toString config.services.cockpit.port}"
-    '';
-  };
+  programs.bash.interactiveShellInit = ''
+    echo "Apps: 'myapps' for status, 'myapps logs NAME', 'myapps restart NAME', 'myapps-upd' to update"
+  '';
 }
