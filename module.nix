@@ -14,8 +14,8 @@ let
     [ -d .git ] || git init -q
     git remote remove origin 2>/dev/null || true
     git remote add origin ${lib.escapeShellArg app.repo}
-    if git fetch --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
-      git reset --hard FETCH_HEAD
+    if git fetch -q --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
+      git reset -q --hard FETCH_HEAD
     else
       echo "fetch failed, using the existing checkout"
       git rev-parse --verify HEAD
@@ -48,10 +48,16 @@ let
     ++ lib.optional (app ? envFile) "${secretId name "env"}:${app.envFile}"
   ) apps);
 
-  # Run pm2 commands against the server's pm2
+  python = pkgs.python3.withPackages (ps: [ ps.textual ]);
+  asApps = "sudo -u myapps env HOME=${home} PM2_HOME=${home}/.pm2";
+
+  # "myapps" opens the monitor; other arguments go to pm2
   myapps = pkgs.writeShellScriptBin "myapps" ''
     cd /
-    exec sudo -u myapps env HOME=${home} PM2_HOME=${home}/.pm2 ${pkgs.pm2}/bin/pm2 "$@"
+    case "''${1:-monit}" in
+      monit) exec ${asApps} TERM="$TERM" COLORTERM="$COLORTERM" ${python}/bin/python ${./monitor.py} ${pkgs.pm2}/bin/pm2 ;;
+      *) exec ${asApps} ${pkgs.pm2}/bin/pm2 "$@" ;;
+    esac
   '';
 in
 {
@@ -62,7 +68,8 @@ in
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    environment = { HOME = home; PM2_HOME = "${home}/.pm2"; PYTHONUNBUFFERED = "1"; };
+    environment = { HOME = home; PM2_HOME = "${home}/.pm2"; PYTHONUNBUFFERED = "1"; PIP_DISABLE_PIP_VERSION_CHECK = "1"; };
+    path = [ pkgs.getconf ]; # pm2 needs this to measure memory
     serviceConfig = {
       User = "myapps";
       StateDirectory = "myapps";
@@ -104,6 +111,6 @@ in
   ];
 
   programs.bash.interactiveShellInit = ''
-    echo "Apps: 'myapps monit' to monitor, 'myapps logs' for logs, 'upd-myapps' to update"
+    echo "Apps: 'myapps' to monitor, 'upd-myapps' to update"
   '';
 }
