@@ -4,7 +4,6 @@ let
   home = "/var/lib/myapps";
   secretId = app: dest: builtins.hashString "sha256" "${app}/${dest}";
 
-  # Fetch, add secrets, build, then run one app
   launcher = name: app: pkgs.writeShellScript "myapps-${name}" ''
     set -eo pipefail
     echo "=== NEW RUN ==="
@@ -12,15 +11,17 @@ let
 
     mkdir -p ${home}/${name}
     cd ${home}/${name}
-    [ -d .git ] || git init -q
-    git remote remove origin 2>/dev/null || true
-    git remote add origin ${lib.escapeShellArg app.repo}
-    if git fetch -q --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
-      git reset -q --hard FETCH_HEAD
-    else
-      echo "fetch failed, using the existing checkout"
-      git rev-parse --verify HEAD
-    fi
+    ${lib.optionalString (app ? repo) ''
+      [ -d .git ] || git init -q
+      git remote remove origin 2>/dev/null || true
+      git remote add origin ${lib.escapeShellArg app.repo}
+      if git fetch -q --depth 1 origin ${lib.escapeShellArg (app.ref or "HEAD")}; then
+        git reset -q --hard FETCH_HEAD
+      else
+        echo "fetch failed, using the existing checkout"
+        git rev-parse --verify HEAD
+      fi
+    ''}
 
     ${lib.concatMapStrings (dest: ''
       install -D -m 600 "$CREDENTIALS_DIRECTORY/${secretId name dest}" ${lib.escapeShellArg dest}
